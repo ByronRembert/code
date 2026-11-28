@@ -1,0 +1,15 @@
+/animate_heatmap.py
+/benchmark.py
+/check_correctness.py
+/make-2d.c
+/Makefile
+/print-2d.c
+/smoke_test.py
+/stencil-2d-hybrid.c
+/stencil-2d-mpi.c
+/stencil-2d-omp.c
+/stencil-2d-pth.c
+/stencil-2d.c
+/utilities.c
+/utilities.h
+/__pycache__
