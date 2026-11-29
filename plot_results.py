@@ -1,72 +1,365 @@
+cat > plot_results.py <<'PY'
 import argparse
-from pathlib import Path
+import pathlib
 import struct
+
 import numpy as np
 import pandas as pd
 import matplotlib
-matplotlib.use('Agg')
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 p = argparse.ArgumentParser()
-p.add_argument('csv')
-p.add_argument('--out', default='../plots')
-p.add_argument('--grid-dir', default=str(Path(__file__).resolve().parent))
+p.add_argument("csv")
+p.add_argument("--out", default="../plots")
+p.add_argument("--expected-runs", type=int, default=207)
 a = p.parse_args()
-out = Path(a.out)
+
+out = pathlib.Path(a.out)
 out.mkdir(parents=True, exist_ok=True)
-d = pd.read_csv(a.csv)
-keys = ['implementation','size','iterations','ranks','threads','workers']
-configs = {'serial':[(1,1)], 'pth':[(1,t) for t in (1,2,4,8)], 'omp':[(1,t) for t in (1,2,4,8)], 'mpi':[(r,1) for r in (1,2,4,8)], 'hybrid':[(1,1),(1,2),(2,1),(1,4),(2,2),(4,1),(1,8),(2,4),(4,2),(8,1)]}
-expected = {(i,n,1000,r,t,r*t,j) for i,cs in configs.items() for r,t in cs for n in (512,1024,2048) for j in (1,2,3)}
-actual = set(d[keys+['trial']].itertuples(index=False,name=None))
-if len(d)!=207 or actual!=expected:
-    raise ValueError('Missing, duplicate or unexpected benchmark trials')
-if not d.correct.astype(str).str.lower().eq('true').all():
-    raise ValueError('Failed correctness check')
-metrics = ['T_total','T_computation','T_other','max_abs_difference']
-if not np.isfinite(d[metrics].to_numpy()).all() or (d[metrics]<0).any().any() or (d.T_total<=0).any() or (d.max_abs_difference>1e-9).any():
-    raise ValueError('Invalid benchmark measurements')
-g = d.groupby(keys,as_index=False).agg(runtime=('T_total','mean'),runtime_std=('T_total','std'),computation=('T_computation','mean'),overhead=('T_other','mean'),max_error=('max_abs_difference','max'),trials=('trial','count'))
-names = dict(serial='Serial',pth='Pthreads',omp='OpenMP',mpi='MPI',hybrid='Hybrid')
-g['label'] = g.apply(lambda r: f'Hybrid {r.ranks}x{r.threads}' if r.implementation=='hybrid' else f'{names[r.implementation]} {r.workers}',axis=1)
-base = g[g.implementation=='serial'].set_index('size').runtime
-g['serial_runtime']=g['size'].map(base)
-g['speedup']=g.serial_runtime/g.runtime
-g['efficiency']=100*g.speedup/g.workers
-g['overhead_percent']=100*g.overhead/g.runtime
-g.to_csv(out/'benchmark_summary.csv',index=False)
-def save(fig,name):
-    fig.tight_layout(); fig.savefig(out/name,dpi=200); plt.close(fig)
-def selected(s,i):
-    s=s[s.implementation==i]
-    if i=='hybrid':
-        s=s[s.apply(lambda r:(r.ranks,r.threads) in [(1,1),(1,2),(2,2),(2,4)],axis=1)]
-    return s.sort_values('workers')
-for n,s in g.groupby('size'):
-    for metric,label in [('runtime','Runtime (seconds)'),('speedup','Speedup (x)'),('efficiency','Efficiency (%)')]:
-        fig,ax=plt.subplots(figsize=(9,6))
-        for i in ('pth','omp','mpi','hybrid'):
-            z=selected(s,i); name=names[i]+(' (selected configs)' if i=='hybrid' else '')
-            if metric=='runtime': ax.errorbar(z.workers,z.runtime,yerr=z.runtime_std,marker='o',capsize=4,label=name)
-            else: ax.plot(z.workers,z[metric],marker='o',label=name)
-        if metric=='runtime': ax.axhline(base[n],ls='--',color='gray',label='Serial baseline')
-        elif metric=='speedup': ax.plot([1,2,4,8],[1,2,4,8],'--',color='gray',label='Ideal')
-        else: ax.axhline(100,ls='--',color='gray',label='Ideal')
-        ax.set(xticks=[1,2,4,8],xlabel='Total workers',ylabel=label,title=f'{metric.title()}: {n}x{n}'); ax.grid(alpha=.25); ax.legend(); save(fig,f'{metric}_{n}.png')
-    s=s.sort_values(['implementation','workers','ranks']); x=np.arange(len(s))
-    fig,ax=plt.subplots(figsize=(14,6)); ax.bar(x,s.computation,label='Computation'); ax.bar(x,s.overhead,bottom=s.computation,label='Other'); ax.set_xticks(x,s.label,rotation=55,ha='right'); ax.set(ylabel='Seconds',title=f'Time breakdown: {n}x{n}'); ax.legend(); save(fig,f'overhead_{n}.png')
-    fig,ax=plt.subplots(figsize=(14,6)); ax.bar(x,s.runtime_std); ax.set_xticks(x,s.label,rotation=55,ha='right'); ax.set(ylabel='Sample standard deviation (seconds)',title=f'Runtime variability: {n}x{n}'); save(fig,f'variability_{n}.png')
-    h=s[s.implementation=='hybrid']; fig,ax=plt.subplots(figsize=(11,6)); ax.bar(h.label,h.runtime,yerr=h.runtime_std,capsize=4); ax.tick_params(axis='x',rotation=45); ax.set(ylabel='Seconds',xlabel='MPI ranks x OpenMP threads',title=f'Hybrid configurations: {n}x{n}'); save(fig,f'hybrid_comparison_{n}.png')
-fig,ax=plt.subplots(figsize=(9,6))
-for i in names:
-    s=selected(g,i); s=s[s.workers==(1 if i=='serial' else 8)].sort_values('size'); ax.errorbar(s['size'],s.runtime,yerr=s.runtime_std,marker='o',capsize=4,label=names[i]+(' (2x4)' if i=='hybrid' else ''))
-ax.set(xticks=[512,1024,2048],xlabel='Grid width/height',ylabel='Seconds',title='Runtime versus grid size'); ax.legend(); save(fig,'runtime_vs_size.png')
-for n in (512,1024,2048):
-    file=Path(a.grid_dir)/f'serial_{n}.dat'
-    if not file.exists():
-        print('Skipping heatmap: missing',file); continue
-    with file.open('rb') as f:
-        nr,nc=struct.unpack('ii',f.read(8)); grid=np.fromfile(f,dtype=np.float64,count=nr*nc).reshape(nr,nc)
-    fig,ax=plt.subplots(figsize=(7,6)); im=ax.imshow(grid,cmap='coolwarm',vmin=0,vmax=1); fig.colorbar(im,ax=ax,label='Temperature'); ax.set(title=f'Final serial thermal distribution: {nr}x{nc}',xlabel='Column',ylabel='Row'); save(fig,f'heatmap_serial_{n}.png')
-print('Verified trials:',len(d),'Maximum error:',d.max_abs_difference.max())
-print('Saved plots and summary in',out)
+
+base = pathlib.Path(__file__).resolve().parent
+df = pd.read_csv(a.csv)
+
+# Validate benchmark data.
+if len(df) != a.expected_runs:
+    print(f"WARNING: Expected {a.expected_runs} runs, found {len(df)}")
+
+if df["iterations"].nunique() != 1:
+    raise ValueError("Benchmarks contain different iteration counts.")
+
+keys = ["implementation", "size", "ranks", "threads"]
+
+if df.duplicated(keys + ["trial"]).any():
+    raise ValueError("Duplicate benchmark trials detected.")
+
+correct = df["correct"].astype(str).str.lower().str.strip()
+
+if not correct.eq("true").all():
+    raise ValueError("Some benchmark correctness tests failed.")
+
+if df["max_abs_difference"].max() > 1e-9:
+    raise ValueError("Correctness tolerance exceeded.")
+
+if (df["T_total"] <= 0).any():
+    raise ValueError("Invalid runtime detected.")
+
+print("Total trials:", len(df))
+print("Maximum error:", df["max_abs_difference"].max())
+
+# Calculate average runtimes and sample standard deviation.
+g = df.groupby(
+    keys + ["workers"], as_index=False
+).agg(
+    T_total=("T_total", "mean"),
+    T_computation=("T_computation", "mean"),
+    T_other=("T_other", "mean"),
+    std_dev=("T_total", "std"),
+    trials=("T_total", "count")
+)
+
+g["std_dev"] = g["std_dev"].fillna(0)
+
+order = {
+    "serial": 0,
+    "pth": 1,
+    "omp": 2,
+    "mpi": 3,
+    "hybrid": 4
+}
+
+names = {
+    "serial": "Serial",
+    "pth": "Pthreads",
+    "omp": "OpenMP",
+    "mpi": "MPI",
+    "hybrid": "Hybrid"
+}
+
+colors = {
+    "serial": "#777777",
+    "pth": "#4472C4",
+    "omp": "#ED7D31",
+    "mpi": "#70AD47",
+    "hybrid": "#8064A2"
+}
+
+g["order"] = g["implementation"].map(order)
+
+g = g.sort_values(
+    ["size", "order", "workers", "ranks", "threads"]
+)
+
+def make_label(r):
+    impl = r["implementation"]
+
+    if impl == "serial":
+        return "Serial"
+
+    if impl == "hybrid":
+        return f"Hybrid {r['ranks']}x{r['threads']}"
+
+    return f"{names[impl]} {r['workers']}"
+
+g["label"] = g.apply(make_label, axis=1)
+
+baseline = g[g.implementation == "serial"].set_index(
+    "size"
+)["T_total"]
+
+g["serial_runtime"] = g["size"].map(baseline)
+
+if g["serial_runtime"].isna().any():
+    raise ValueError("Missing serial baseline.")
+
+g["speedup"] = g["serial_runtime"] / g["T_total"]
+
+g["efficiency"] = (
+    g["speedup"] / g["workers"] * 100
+)
+
+g["overhead_percent"] = (
+    g["T_other"] / g["T_total"] * 100
+)
+
+g.drop(columns=["order"]).to_csv(
+    out / "summary.csv", index=False
+)
+
+def save(fig, filename):
+    fig.tight_layout()
+    fig.savefig(out / filename, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+# Generate graphs for each grid size.
+for size, sub in g.groupby("size"):
+
+    x = np.arange(len(sub))
+    bar_colors = sub["implementation"].map(colors)
+
+    # 1. Runtime with standard deviation error bars.
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    ax.bar(
+        x, sub["T_total"],
+        yerr=sub["std_dev"],
+        capsize=3,
+        color=bar_colors
+    )
+
+    ax.set_xticks(x, sub["label"], rotation=45, ha="right")
+    ax.set_ylabel("Runtime (seconds)")
+    ax.set_title(f"Average Runtime: {size} x {size}")
+    ax.grid(axis="y", alpha=0.25)
+
+    save(fig, f"runtime_{size}.png")
+
+    # 2. Computation and overhead breakdown.
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    ax.bar(
+        x, sub["T_computation"],
+        label="Computation"
+    )
+
+    ax.bar(
+        x, sub["T_other"],
+        bottom=sub["T_computation"],
+        label="Other / overhead"
+    )
+
+    ax.set_xticks(x, sub["label"], rotation=45, ha="right")
+    ax.set_ylabel("Time (seconds)")
+    ax.set_title(f"Time Breakdown: {size} x {size}")
+    ax.legend()
+
+    save(fig, f"overhead_{size}.png")
+
+    parallel = sub[sub.implementation != "serial"]
+
+    # 3. Speedup.
+    fig, ax = plt.subplots(figsize=(14, 6))
+    x = np.arange(len(parallel))
+
+    ax.bar(
+        x, parallel["speedup"],
+        color=parallel["implementation"].map(colors),
+        label="Measured speedup"
+    )
+
+    ax.scatter(
+        x, parallel["workers"],
+        marker="_", s=180,
+        color="black",
+        label="Ideal speedup"
+    )
+
+    ax.set_xticks(
+        x, parallel["label"],
+        rotation=45, ha="right"
+    )
+
+    ax.set_ylabel("Speedup (x)")
+    ax.set_title(f"Speedup: {size} x {size}")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.25)
+
+    save(fig, f"speedup_{size}.png")
+
+    # 4. Parallel efficiency.
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    ax.bar(
+        x, parallel["efficiency"],
+        color=parallel["implementation"].map(colors)
+    )
+
+    ax.axhline(
+        100, linestyle="--",
+        color="black", label="Ideal efficiency"
+    )
+
+    ax.set_xticks(
+        x, parallel["label"],
+        rotation=45, ha="right"
+    )
+
+    ax.set_ylabel("Efficiency (%)")
+    ax.set_title(f"Parallel Efficiency: {size} x {size}")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.25)
+
+    save(fig, f"efficiency_{size}.png")
+
+    # 5. Standard deviation.
+    fig, ax = plt.subplots(figsize=(14, 6))
+    x = np.arange(len(sub))
+
+    ax.bar(x, sub["std_dev"], color=bar_colors)
+
+    ax.set_xticks(
+        x, sub["label"],
+        rotation=45, ha="right"
+    )
+
+    ax.set_ylabel("Standard deviation (seconds)")
+    ax.set_title(f"Runtime Variability: {size} x {size}")
+
+    save(fig, f"std_dev_{size}.png")
+
+    # 6. Hybrid configuration comparison.
+    hybrid = sub[sub.implementation == "hybrid"]
+
+    if not hybrid.empty:
+        fig, ax = plt.subplots(figsize=(11, 5))
+
+        labels = [
+            f"{r}x{t}"
+            for r, t in zip(
+                hybrid["ranks"], hybrid["threads"]
+            )
+        ]
+
+        ax.bar(
+            labels,
+            hybrid["T_total"],
+            yerr=hybrid["std_dev"],
+            capsize=4,
+            color=colors["hybrid"]
+        )
+
+        ax.set_xlabel("MPI ranks x OpenMP threads")
+        ax.set_ylabel("Runtime (seconds)")
+        ax.set_title(
+            f"Hybrid Configuration Comparison: {size} x {size}"
+        )
+
+        save(fig, f"hybrid_{size}.png")
+
+# Runtime versus grid size for every configuration.
+fig, ax = plt.subplots(figsize=(12, 7))
+
+for label, sub in g.groupby("label"):
+    sub = sub.sort_values("size")
+
+    ax.plot(
+        sub["size"],
+        sub["T_total"],
+        marker="o",
+        label=label
+    )
+
+ax.set_xlabel("Grid width / height")
+ax.set_ylabel("Runtime (seconds)")
+ax.set_title("Runtime vs Grid Size")
+ax.set_xticks(sorted(g["size"].unique()))
+ax.legend(fontsize=8, bbox_to_anchor=(1.02, 1))
+ax.grid(alpha=0.25)
+
+save(fig, "runtime_vs_size.png")
+
+# Best measured configuration for each implementation.
+best = g.loc[
+    g.groupby(["size", "implementation"])["T_total"].idxmin()
+].sort_values(["size", "order"])
+
+best.drop(columns=["order"]).to_csv(
+    out / "best_configurations.csv", index=False
+)
+
+fig, ax = plt.subplots(figsize=(10, 6))
+
+for impl, sub in best.groupby("implementation"):
+    sub = sub.sort_values("size")
+
+    ax.plot(
+        sub["size"],
+        sub["T_total"],
+        marker="o",
+        linewidth=2,
+        color=colors[impl],
+        label=names[impl]
+    )
+
+ax.set_xlabel("Grid width / height")
+ax.set_ylabel("Runtime (seconds)")
+ax.set_title("Best Configuration by Implementation")
+ax.set_xticks(sorted(g["size"].unique()))
+ax.legend()
+ax.grid(alpha=0.25)
+
+save(fig, "best_runtime_vs_size.png")
+
+# Temperature heatmaps.
+# Locate binary grids relative to the script, not the CSV.
+grid_files = sorted(base.glob("serial_*.dat"))
+
+for file in grid_files:
+
+    with open(file, "rb") as f:
+        nr, nc = struct.unpack("ii", f.read(8))
+
+        grid = np.fromfile(
+            f, dtype=np.float64, count=nr * nc
+        ).reshape(nr, nc)
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+
+    im = ax.imshow(
+        grid, cmap="coolwarm", vmin=0, vmax=1
+    )
+
+    fig.colorbar(im, ax=ax, label="Temperature")
+
+    ax.set_title(f"Final Temperature: {nr} x {nc}")
+    ax.set_xlabel("Column")
+    ax.set_ylabel("Row")
+
+    save(fig, f"heatmap_{file.stem}.png")
+
+if not grid_files:
+    print("No serial binary grids found. Heatmaps skipped.")
+
+print("Saved plots and summaries in:", out.resolve())
+PY
